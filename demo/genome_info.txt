@@ -1,0 +1,2 @@
+chr1_MATERNAL (total length: 48000 bp)
+chr1_PATERNAL (total length: 48000 bp)
