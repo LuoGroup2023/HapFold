@@ -13,9 +13,48 @@
 #include <iostream>
 #include <mutex> // hash table
 #include <unordered_map>
+#include <array>
 #define yak_ch_eq(a, b) ((a) >> YAK_COUNTER_BITS == (b) >> YAK_COUNTER_BITS) // lower 8 bits for counts; higher bits for k-mer
 #define yak_ch_hash(a) ((a) >> YAK_COUNTER_BITS)
 KHASHL_SET_INIT(, yak_ht_t, yak_ht, uint64_t, yak_ch_hash, yak_ch_eq)
+
+struct yak_position_index
+{
+	struct shard {
+		std::mutex mutex;
+		std::unordered_map<uint32_t, yak_ht_t *> buckets;
+	};
+	std::array<shard, 4096> shards;
+
+	~yak_position_index()
+	{
+		for (auto &part : shards)
+			for (const auto &bucket : part.buckets)
+				yak_ht_destroy(bucket.second);
+	}
+};
+
+// Keep the original 30-bit bucket and key layout. Only occupied buckets exist.
+static yak_ht_t *position_bucket(const yak_ch_t *h, uint64_t key, bool create)
+{
+	const uint32_t id = key & YAK_POS_MASK;
+	if (!h->positions)
+		return h->h[id].h;
+
+	auto &index = *h->positions;
+	auto &part = index.shards[id & (index.shards.size() - 1)];
+	if (create) {
+		std::lock_guard<std::mutex> lock(part.mutex);
+		auto entry = part.buckets.emplace(id, nullptr);
+		if (entry.second)
+			entry.first->second = yak_ht_init();
+		return entry.first->second;
+	}
+	// Mapping starts after all index workers have joined.
+	const auto &buckets = part.buckets;
+	auto entry = buckets.find(id);
+	return entry == buckets.end() ? nullptr : entry->second;
+}
 
 std::unordered_map<uint64_t, std::vector<RepeatInfo>> repeated_kmers_map;
 
@@ -161,8 +200,20 @@ yak_ch_t *yak_ch_init(int k, int pre, int n_hash, int n_shift)
 	return h;
 }
 
+yak_ch_t *yak_ch_init_positions(int k)
+{
+	yak_ch_t *h;
+	CALLOC(h, 1);
+	h->k = k;
+	h->pre = 30;
+	h->positions = new yak_position_index;
+	return h;
+}
+
 void yak_ch_destroy_bf(yak_ch_t *h)
 {
+	if (h->positions)
+		return;
 	int i;
 	for (i = 0; i < 1 << h->pre; ++i)
 	{
@@ -177,6 +228,11 @@ void yak_ch_destroy(yak_ch_t *h)
 	int i;
 	if (h == 0)
 		return;
+	if (h->positions) {
+		delete h->positions;
+		free(h);
+		return;
+	}
 	yak_ch_destroy_bf(h);
 	for (i = 0; i < 1 << h->pre; ++i)
 		yak_ht_destroy(h->h[i].h);
@@ -341,26 +397,13 @@ int yak_ch_insert_list_kmer_full(yak_ch_t *h, yak_ch_t *h_pos,
 								 const uint32_t *pos, const bool *f,
 								 long i)
 {
-	int j, mask = (1 << h->pre) - 1, mask_pos = (1 << 30) - 1, n_ins = 0;
-	yak_ch1_t *g, *g_pos;
-	if (n == 0)
-		return 0;
-	// g = &h->h[a[0] & mask];
-	// g_pos = &h_pos->h[a[0] & mask_pos];
-
+	int j, mask = (1 << h->pre) - 1, n_ins = 0;
 	for (j = 0; j < n; ++j)
 	{
 		int ins = 1, absent;
 		yak_ch1_t *g = &h->h[a[j] & mask];
-		yak_ch1_t *g_pos = &h_pos->h[a[j] & mask_pos];
 		uint64_t x = a[j] >> h->pre;
-		uint64_t x2 = a[j] >> 30;
-		khint_t k, k_pos;
-		// std::cout<<"j: "<<j<<std::endl;
-		// if ((a[j] & mask) != (a[0] & mask))
-		// 	continue;
-		// if ((a[j] & mask_pos) != (a[0] & mask_pos))
-		// 	continue;
+		khint_t k;
 		if (create_new)
 		{
 			if (g->b)
@@ -368,76 +411,19 @@ int yak_ch_insert_list_kmer_full(yak_ch_t *h, yak_ch_t *h_pos,
 
 			if (ins)
 			{
-				// 插入 kmer 本体 + r[j] + forward mask
 				k = yak_ht_put(g->h, x << YAK_COUNTER_BITS, &absent);
 				if (absent)
 				{
-					// std::cout<<"g_pos : a[0] & mask_pos :" << (a[0] & mask_pos) << std::endl;
-					// std::cout<<"g : a[0] & mask :" << (a[0] & mask) << std::endl;
 					++n_ins;
 					kh_key(g->h, k) |= r[j];
 					if (f[j])
-					{
 						kh_key(g->h, k) |= YAK_FORWARD_MASK;
-					}
 
-					//....
-					uint64_t key_h = kh_key(g->h, k);
-
-					// int get_k = yak_ch_get_k(h, a[j]);
-					// if (get_k == -1)
-					// {
-					// 	uint16_t utg = get_k & YAK_KEY_MASK;
-					// 	// std::cout << "utg=" << utg << std::endl;
-					// }
-					// kmer 本体 (高位去掉计数位)
-					uint64_t kmer = key_h >> YAK_COUNTER_BITS;
-					std::string kmer_str_in_h = decode_kmer(kmer, k);
-					// printf("raw_key=%lu, kmer_code=%lu, kmer=%s\n",
-					// 	   key_h, kmer, kmer_str_in_h.c_str());
-					// read id（在低位的 KEY_MASK 范围里）
-					uint64_t read_id = key_h & YAK_KEY_MASK;
-
-					// 是否 forward
-					bool is_forward = key_h & YAK_FORWARD_MASK;
-
-					// 是否重复
-					bool is_repeat = key_h & YAK_REPEAT_MASK;
-					std::string kmer_str = decode_kmer(a[j], h->k);
-					// std::cout << a[j] << std::endl;
-					// printf("pos=%u, readID=%lu, forward=%d, repeat=%d\n",
-					// pos[j], read_id, is_forward, is_repeat);
-					//...
-					//  插入位置信息
-					int absent1;
-					k_pos = yak_ht_put(g_pos->h, x2 << 30, &absent1);
-					// std::cout << absent1 << std::endl;
-					if (absent1)
-					{
-
-						kh_key(g_pos->h, k_pos) |= (pos[j] & YAK_POS_MASK);
-					}
-					else
-					{
-						printf("absent1 = %d", absent1);
-						int ha = (kh_key(g_pos->h, k_pos) & YAK_KEY_MASK) ^ r[j];
-					}
-
-					// std::cout << ((a[j] >> 30) << 30) << std::endl;
-					k = yak_ht_get(g_pos->h, x2 << 30);
-					// std::cout<<"x2 << 30: "<<(x2 << 30)<<std::endl;
-
-					// std::cout<<"g_pos->count in: "<<g_pos->h->count<<" g_pos->keys: "<<g_pos->h->keys<<std::endl;
-					//  std::cout<<k<<std::endl;
-					//  std::cout<<k_pos<<std::endl;
-					uint64_t key_pos = kh_key(g_pos->h, k);
-					uint32_t position = key_pos & YAK_POS_MASK;
-					uint32_t position2 = 65535;
-					// printf("position=%u\n", position);
-					// std::cout<<"a[j] & mask_pos: "<<(a[j] & mask_pos)<<std::endl;
-					// std::cout<<"a[j] : "<<(a[j])<<std::endl;
-					yak_ch_get_pos(h, h_pos, a[j], &position2);
-					// printf("position2=%u\n", position2);
+					yak_ht_t *bucket = position_bucket(h_pos, a[j], true);
+					int absent_pos;
+					khint_t k_pos = yak_ht_put(bucket, a[j] & ~uint64_t(YAK_POS_MASK), &absent_pos);
+					if (absent_pos)
+						kh_key(bucket, k_pos) |= pos[j] & YAK_POS_MASK;
 				}
 
 				else if (((kh_key(g->h, k) & YAK_KEY_MASK) ^ r[j]) != 0)
@@ -975,43 +961,19 @@ void yak_ch_get_pos_test(yak_ch_t *h, yak_ch_t *h_pos, uint64_t x, uint32_t *pos
 uint64_t yak_ch_get_pos(const yak_ch_t *h, const yak_ch_t *h_pos, uint64_t x, uint32_t *pos)
 {
 	int mask = (1 << h->pre) - 1;
-	int mask_pos = (1 << 30) - 1;
 	yak_ht_t *g = h->h[x & mask].h;
-	yak_ht_t *g_pos = h_pos->h[x & mask_pos].h;
-	// std::cout<<"yak_ch_get_pos : x & mask_pos :" << (x & mask_pos) << std::endl;
-	khint_t k, k_pos;
-	k = yak_ht_get(g, x >> h->pre << YAK_COUNTER_BITS);
+	khint_t k = yak_ht_get(g, x >> h->pre << YAK_COUNTER_BITS);
 	if (k == kh_end(g) || (kh_key(g, k) & YAK_REPEAT_MASK) != 0)
-	{
 		return -1;
+
+	*pos = UINT32_MAX;
+	yak_ht_t *bucket = position_bucket(h_pos, x, false);
+	if (bucket) {
+		khint_t k_pos = yak_ht_get(bucket, x & ~uint64_t(YAK_POS_MASK));
+		if (k_pos != kh_end(bucket))
+			*pos = kh_key(bucket, k_pos) & YAK_POS_MASK;
 	}
-
-	uint64_t id = kh_key(g, k) & YAK_KEY_MASK;
-	// std::cout<<(x >> 30) << 30<<std::endl;
-	k_pos = yak_ht_get(g_pos, (x >> 30) << 30);
-	// std::cout<<"yak_ch_get_pos : (x >> 30) << 30 :" << ((x >> 30) << 30) << std::endl;
-	if (k_pos != kh_end(g_pos))
-	{
-		(*pos) = (kh_key(g_pos, k_pos) & YAK_POS_MASK);
-		// printf("Found position: %u\n", *pos); // 正常找到
-		// std::cout<<"g_pos->count: "<<g_pos->count<<" g_pos->keys: "<<g_pos->keys<<std::endl;
-	}
-	else
-	{
-
-		if (k_pos == kh_end(g_pos))
-		{
-			// std::cout << k_pos << " " << kh_end(g_pos) << std::endl;
-			// std::cout << "Position not found for x=" << x << std::endl;
-			// std::cout << "g_pos->count: " << g_pos->count << " g_pos->keys: " << g_pos->keys << std::endl;
-
-			(*pos) = -1;
-			// uint32_t pos2 = kh_key(g_pos, k_pos) & YAK_KEY_MASK;
-			// printf("pos2: %u\n", pos2);
-		}
-	}
-
-	return id;
+	return kh_key(g, k) & YAK_KEY_MASK;
 }
 
 uint64_t yak_ch_get_pos_for_repeat(const yak_ch_t *h, const yak_ch_t *h_pos, uint64_t x, uint32_t *pos)

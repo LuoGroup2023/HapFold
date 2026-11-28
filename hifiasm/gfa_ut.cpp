@@ -12,6 +12,7 @@
 #include "Overlaps.h"
 #include "hic.h"
 #include "Purge_Dups.h"
+#include "HelperChimeraPolicy.h"
 
 #define generic_key(x) (x)
 KRADIX_SORT_INIT(srt64, uint64_t, generic_key, 8)
@@ -925,6 +926,7 @@ void asg_arc_cut_chimeric(asg_t *g, ma_hit_t_alloc* src, asg64_v *in, uint32_t o
 
 	for (v = 0; v < n_vtx; ++v) {
         if (g->seq[v>>1].del) continue;
+        if (leanasm::skip_helper_chimera(v>>1,leanasm::READ_GRAPH)) continue;
         if (te && te->hh[v>>1]) continue;
 		if(g->seq_vis[v] == 0) {
             if((get_arcs(g, v, &(ei[0]), 1)!=1) || (get_arcs(g, v^1, &(ei[1]), 1)!=1)) continue;
@@ -954,6 +956,7 @@ void asg_arc_cut_chimeric(asg_t *g, ma_hit_t_alloc* src, asg64_v *in, uint32_t o
 
         if(!el_n) continue;
         if(te && te->hh[v>>1]) continue;
+        if (leanasm::skip_helper_chimera(v>>1,leanasm::READ_GRAPH)) continue;
         asg_seq_del(g, v>>1);
         cnt++;
     }
@@ -1587,6 +1590,7 @@ void asg_arc_cut_chimeric_cmk(asg_t *g, asg64_v *in, int32_t max_ext, float len_
         // if((v>>1)==17078) fprintf(stderr, "[M::%s::] v:%u, del:%u, seq_vis:%u\n", __func__, v, g->seq[v>>1].del, g->seq_vis[v]);
         if (g->seq[v>>1].del) continue;
         if (cmk[v>>1] > cmk_cut) continue;
+        if (leanasm::skip_helper_chimera(v>>1,leanasm::CHEMICAL_GRAPH)) continue;
         if((test_bub == 0) || (g->seq_vis[v] == 0)) {
             av = asg_arc_a(g, v); nv = asg_arc_n(g, v);
             if (nv < 2) continue;
@@ -1689,6 +1693,7 @@ uint32_t is_topo, uint32_t min_diff, ma_hit_t_alloc *rev, R_to_U* rI, uint32_t *
 
     for (v = 0; v < n_vtx; ++v) {
         if (g->seq[v>>1].del) continue;
+        if (leanasm::skip_helper_chimera(v>>1,leanasm::BUBBLE_CHIMERA)) continue;
         if(g->seq_vis[v] == 0) {
             av = asg_arc_a(g, v); nv = asg_arc_n(g, v);
             if (nv < 2) continue;

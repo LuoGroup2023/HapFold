@@ -80,6 +80,7 @@ typedef struct
 } yak_bf_t;
 
 struct yak_ht_t;
+struct yak_position_index;
 
 typedef struct
 {
@@ -92,6 +93,7 @@ typedef struct
 	int k, pre, n_hash, n_shift;
 	uint64_t tot;
 	yak_ch1_t *h;
+	struct yak_position_index *positions;
 } yak_ch_t;
 
 typedef struct
@@ -138,6 +140,7 @@ void yak_bf_destroy(yak_bf_t *b);
 int yak_bf_insert(yak_bf_t *b, uint64_t hash);
 
 yak_ch_t *yak_ch_init(int k, int pre, int n_hash, int n_shift);
+yak_ch_t *yak_ch_init_positions(int k);
 
 void yak_ch_destroy(yak_ch_t *h);
 void yak_ch_destroy_bf(yak_ch_t *h);

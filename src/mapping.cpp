@@ -283,7 +283,7 @@ pldat_t *yak_count_multi_new(const char *fn, const yak_copt_t *opt, yak_ch_t *h0
 		pl->create_new = 1;
 		pl->h = yak_ch_init(opt->k, opt->pre, opt->bf_n_hash, opt->bf_shift);
 	}
-	pl->h_pos = yak_ch_init(opt->k, 30, opt->bf_n_hash, opt->bf_shift); // 新增：初始化存pos的哈希表
+	pl->h_pos = yak_ch_init_positions(opt->k);
 	pl->names = new std::vector<char *>();
 
 	kt_pipeline(3, worker_pipeline, pl, 3);
@@ -291,6 +291,16 @@ pldat_t *yak_count_multi_new(const char *fn, const yak_copt_t *opt, yak_ch_t *h0
 	gzclose(fp);
 
 	return pl;
+}
+
+static void destroy_mapping_index(pldat_t *index)
+{
+	yak_ch_destroy(index->h);
+	yak_ch_destroy(index->h_pos);
+	for (char *name : *index->names)
+		free(name);
+	delete index->names;
+	free(index);
 }
 
 // Map unitigs to hic data.
@@ -1369,8 +1379,7 @@ int main_hic_map(int argc, char *argv[])
 
 	do_mapping(h, hic_fn1, hic_fn2, fn_out);
 
-	free(h->h);
-	free(h);
+	destroy_mapping_index(h);
 	return 0;
 }
 
@@ -3685,9 +3694,13 @@ int main_poreC_map_test(int argc, char *argv[])
 
     if (query_read == NULL || hic_fn1 == NULL || hic_fn2 == NULL)
     {
+        if (query_read) bseq_close(query_read);
+        if (hic_fn1) bseq_close(hic_fn1);
+        if (hic_fn2) bseq_close(hic_fn2);
         fprintf(stderr, "ERROR: failed to open input files\n");
         return 1;
     }
+    bseq_close(query_read);
 
     if (csv_filename != NULL)
     {
@@ -3701,7 +3714,6 @@ int main_poreC_map_test(int argc, char *argv[])
 
     do_mapping2(h, hic_fn1, hic_fn2, fn_out, node_type_map1);
 
-    free(h->h);
-    free(h);
+    destroy_mapping_index(h);
     return 0;
 }

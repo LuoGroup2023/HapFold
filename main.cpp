@@ -2171,6 +2171,7 @@ static void print_main_help()
             "Usage: HapFold <command> [arguments]\n\n"
             "Commands:\n"
             "  hifiasm       Run the embedded hifiasm assembler\n"
+            "  --lc         Run low-coverage assembly (--lc --help for options)\n"
             "  mapping       Map Hi-C/Pore-C reads to graph sequences\n"
             "  scaffolding   Refine graph, phase and scaffold\n"
             "  run           Run hifiasm followed by the HapFold workflow\n"
@@ -2204,6 +2205,11 @@ int main(int argc, char *argv[])
         hapfold::print_main_help();
         return 1;
     }
+
+    if (strcmp(argv[1], "--lc") == 0)
+        return ::hapfold_lc_main(argc, argv);
+    if (strcmp(argv[1], "--hybrid-native-worker") == 0)
+        return ::hapfold_lc_worker(argc, argv);
 
     /*
      * hifiasm 自己会完成 timer reset 和日志输出。

@@ -1,10 +1,11 @@
 # HapFold
 
-Haplotype-aware assembly and T2T-level scaffolding for diploid genomes.
+Haplotype-aware assembly and scaffolding. HapFold-LC adds low-coverage
+assembly for HiFi and ONT simplex reads, with optional short-read augmentation.
 
 [![BioConda Downloads](https://img.shields.io/conda/dn/bioconda/hapfold?label=bioconda%20downloads)](https://anaconda.org/bioconda/hapfold)
 [![BioConda Version](https://img.shields.io/conda/vn/bioconda/hapfold?label=bioconda)](https://anaconda.org/bioconda/hapfold)
-[![License](https://img.shields.io/github/license/LuoGroup2023/HapFold)](https://github.com/LuoGroup2023/HapFold/blob/main/LICENSE)
+[![License](https://img.shields.io/github/license/LuoGroup2023/HapFold)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/LuoGroup2023/HapFold?sort=semver)](https://github.com/LuoGroup2023/HapFold/releases)
 [![Views](https://komarev.com/ghpvc/?username=LuoGroup2023-HapFold&label=Views&color=009E73&style=flat)](https://github.com/LuoGroup2023/HapFold)
 [![Stars](https://img.shields.io/github/stars/LuoGroup2023/HapFold?style=social)](https://github.com/LuoGroup2023/HapFold/stargazers)
@@ -14,25 +15,47 @@ contacts. It can run the embedded Hifiasm assembly frontend and HapFold
 scaffolding as one workflow, or run mapping and scaffolding separately from
 existing Hifiasm GFA files.
 
+| Workflow | Command |
+|---|---|
+| Original HapFold assembly and scaffolding | [`hapfold run`](#complete-run-workflow) |
+| Original HapFold with existing graphs | [`hapfold mapping` and `hapfold scaffolding`](#running-mapping-and-scaffolding-separately) |
+| Native hifiasm assembly or phasing | [`hapfold hifiasm`](#native-assembly) |
+| HapFold-LC assembly and Hi-C phasing | [`hapfold --lc`](#low-coverage-assembly) |
+| HapFold-LC diploid scaffolding | [`hapfold --lc --scaffolding`](#lc-scaffolding) |
+
 ## Quick installation
 
-Requirements: Linux, `g++` 8.5 or newer, `make`, `zlib`, and pthreads.
+Build this branch on x86-64 Linux with SSE4.2 and POPCNT, `g++` 8.5 or newer
+with C++17 support, `make`, zlib and OpenSSL development libraries, and Boost
+headers.
 
 ```bash
-git clone https://github.com/LuoGroup2023/HapFold.git
+git clone --branch hapfold-lc --single-branch https://github.com/LuoGroup2023/HapFold.git
 cd HapFold
 make -j8
+export PATH="$PWD:$PATH"
+hapfold --lc --help
 ```
+
+The build provides both `HapFold` and `hapfold` as names for the same
+executable. All examples below work with either name. The `run` and
+`mapping` commands take paired contacts. The `scaffolding` command reads
+an existing contact mapping and assembly graphs. Use `hapfold hifiasm`
+for native assembly without contacts.
+
+Keep the executable and its `build/libhifiasm_embedded.so` together. Run
+`make standalone-hifiasm` to build the optional `hifiasm/hifiasm` launcher
+for the same assembly core.
 
 ## Quick start
 
 The shortest complete HiFi + Hi-C command is:
 
 ```bash
-HapFold run \
+hapfold run \
   -t THREADS -n CHR_N \
   -1 hic.R1.fastq.gz -2 hic.R2.fastq.gz \
-  -o result/asm \
+  -o asm_hifi \
   -- hifi.fastq.gz
 ```
 
@@ -40,10 +63,10 @@ For ONT simplex reads, pass the native Hifiasm `--ont` option after the
 separator:
 
 ```bash
-HapFold run \
+hapfold run \
   -t THREADS -n CHR_N \
   -1 hic.R1.fastq.gz -2 hic.R2.fastq.gz \
-  -o result/ont \
+  -o asm_ont \
   -- --ont ont.simplex.fastq.gz
 ```
 
@@ -51,6 +74,108 @@ HapFold run \
 Everything after `--` is passed to the embedded Hifiasm frontend.
 `THREADS` is the number of CPU threads, and `CHR_N` is the expected total
 number of chromosomes in the diploid genome (for example, `46` for human).
+
+## Native assembly
+
+```bash
+hapfold hifiasm -t64 -o asm hifi.fq.gz
+hapfold hifiasm --ont -t64 -o asm_ont ont.fq.gz
+hapfold hifiasm --ul ul.fq.gz -t64 -o asm_ul hifi.fq.gz
+hapfold hifiasm --h1 hic.R1.fq.gz --h2 hic.R2.fq.gz -t64 -o asm_hic hifi.fq.gz
+hapfold hifiasm --ont --h1 hic.R1.fq.gz --h2 hic.R2.fq.gz -t64 -o asm_ont_hic ont.fq.gz
+hapfold hifiasm -1 paternal.yak -2 maternal.yak -t64 -o asm_trio hifi.fq.gz
+```
+
+The embedded assembler accepts the native hifiasm option syntax. Native
+options also go after `--` in the original `run` command. For example:
+
+```bash
+hapfold run -t 64 -n 46 -1 hic.R1.fq.gz -2 hic.R2.fq.gz -o asm \
+  -- --ul ul.fq.gz --hg-size 3.1g hifi.fq.gz
+```
+
+## Low-coverage assembly
+
+Pass one long-read FASTQ, or gzip-compressed FASTQ, and both Hi-C mates to
+`--lc`. HiFi is the default. Add `--ont` for ONT simplex reads and use `--ul`
+for auxiliary ultralong reads in a HiFi assembly. To enable short-read
+augmentation, supply both `--sr1` and `--sr2` and put Minia and minimap2 on
+`PATH` or specify `--minia` and `--minimap2`.
+
+LC runs an initial assembly (R0) and three augmentation rounds by default.
+Set `--rounds N` to change the number of augmentation rounds. Native `-r`
+controls read correction within each assembly. The final round uses Hi-C
+and saves the mapping-stage unitig graph and native paired positions.
+
+```bash
+# HiFi + Hi-C
+hapfold --lc -t64 -o asm_lc \
+  --h1 hic.R1.fq.gz --h2 hic.R2.fq.gz hifi.fq.gz
+
+# ONT + Hi-C
+hapfold --lc --ont -t64 -o asm_ont_lc \
+  --h1 hic.R1.fq.gz --h2 hic.R2.fq.gz ont.fq.gz
+
+# HiFi + short reads + Hi-C
+hapfold --lc -t64 -o asm_sr_lc --sr1 sr.R1.fq.gz --sr2 sr.R2.fq.gz \
+  --h1 hic.R1.fq.gz --h2 hic.R2.fq.gz hifi.fq.gz
+
+# ONT simplex + short reads + Hi-C
+hapfold --lc --ont -t64 -o asm_ont_sr_lc --sr1 sr.R1.fq.gz --sr2 sr.R2.fq.gz \
+  --h1 hic.R1.fq.gz --h2 hic.R2.fq.gz ont.fq.gz
+
+# HiFi + ultralong ONT + short reads + Hi-C
+hapfold --lc --ul ul.fq.gz -t64 -o asm_ul_lc --sr1 sr.R1.fq.gz --sr2 sr.R2.fq.gz \
+  --h1 hic.R1.fq.gz --h2 hic.R2.fq.gz hifi.fq.gz
+
+# Polyploid contig phasing
+hapfold --lc --n-hap 4 --hg-size 3.1g -t64 -o asm_poly \
+  --sr1 sr.R1.fq.gz --sr2 sr.R2.fq.gz \
+  --h1 hic.R1.fq.gz --h2 hic.R2.fq.gz hifi.fq.gz
+```
+
+`--ul` accepts a comma-separated file list and uses the core's UL alignment
+and graph processing. `--n-hap` sets the number of haplotypes for native
+phasing. `--hg-size` is the haploid genome size. The final contig graphs and
+FASTAs, including `hap1.fasta`, `hap2.fasta` and the native contact bundle,
+are in `PREFIX.lc/final/`. To resume an interrupted LC run, rerun the same
+command with `--resume`.
+
+For diploid runs, add `--debug-primary-before-hic` to save the last round's
+primary graph and FASTA as `primary_no_hic.gfa` and `primary_no_hic.fasta`
+alongside the phased contigs:
+
+```bash
+hapfold --lc --ont --debug-primary-before-hic -t64 -o asm_both \
+  --h1 hic.R1.fq.gz --h2 hic.R2.fq.gz ont.fq.gz
+```
+
+### LC scaffolding
+
+Add `--scaffolding` to continue directly from diploid LC phasing into LC
+scaffolding. To reuse an existing result, give its final directory with
+`--from`.
+
+```bash
+hapfold --lc --scaffolding -t64 -o asm_lc_scaf \
+  --h1 hic.R1.fq.gz --h2 hic.R2.fq.gz hifi.fq.gz
+
+hapfold --lc --ont --scaffolding -t64 -o asm_ont_lc_scaf \
+  --sr1 sr.R1.fq.gz --sr2 sr.R2.fq.gz \
+  --h1 hic.R1.fq.gz --h2 hic.R2.fq.gz ont.fq.gz
+
+hapfold --lc --scaffolding --from asm_lc_scaf.lc/final -t64 -o asm_reuse
+```
+
+The main outputs are `PREFIX.scaffolding/scaffolds.fa` and
+`PREFIX.scaffolding/scaffolds.agp`. LC projects the final native Hi-C
+contacts onto phased contigs using their read placements. The
+default MCL inflation is 1.8, the endpoint window is 1 Mb, and the confidence
+ratio is 1.2. Telomere locks use NCRF on PATH or `--ncrf PATH`. Native
+`--dual-scaf` (LC alias `--scaf`) controls the original assembler's diploid
+self-scaffolding. The existing `hapfold scaffolding` command below continues
+to use the original HapFold algorithm and its sparse contact matrix.
+LC scaffolding algorithm and dependency credits are in [THIRD_PARTY.md](lc/THIRD_PARTY.md).
 
 ## Why HapFold?
 
@@ -79,6 +204,7 @@ HapFold run            embedded Hifiasm followed by HapFold scaffolding
 HapFold hifiasm        embedded Hifiasm frontend only
 HapFold mapping        contact-read mapping only
 HapFold scaffolding    phasing and scaffolding from existing assembly graphs
+HapFold --lc           low-coverage assembly and Hi-C phasing
 ```
 
 Use `HapFold <command> -h` for the options compiled into the installed binary.
@@ -101,6 +227,19 @@ exact-extension and chain mapping, supplemented by bounded independent
 unique-anchor support. The accepted paired hits are converted directly into
 the HapFold contact matrix for downstream phasing and scaffolding.
 
+To use the native primary or trio assembly preset before the original
+HapFold contact mapping and scaffolding, select `default` or `trio`.
+Both presets take the same paired contacts as the Hi-C preset:
+
+```bash
+hapfold run --hifiasm-mode default -t 64 -n 46 \
+  -1 hic.R1.fq.gz -2 hic.R2.fq.gz -o asm_default -- hifi.fq.gz
+
+hapfold run --hifiasm-mode trio -t 64 -n 46 \
+  --hifiasm-hap1-yak paternal.yak --hifiasm-hap2-yak maternal.yak \
+  -1 hic.R1.fq.gz -2 hic.R2.fq.gz -o asm_trio -- hifi.fq.gz
+```
+
 ### `run` options
 
 | Option | Meaning | Default |
@@ -112,6 +251,7 @@ the HapFold contact matrix for downstream phasing and scaffolding.
 | `-o`, `--output-prefix STR` | Shared output prefix | `hifiasm.asm` |
 | `--hapfold-output DIR` | Final HapFold directory | `<prefix>.hapfold` |
 | `--hifiasm-mode hic\|default\|trio` | Embedded assembly mode | `hic` |
+| `--hifiasm-hap1-yak FILE`, `--hifiasm-hap2-yak FILE` | Parental k-mer databases for trio mode | required in trio mode |
 | `--high-quality-utg` | Use five correction rounds and enhanced graph cleaning | off |
 | `--keep-hifiasm-output` | Retain all raw Hifiasm outputs and restart caches | off |
 | `--mapping-output FILE` | Preserved sparse contact matrix | `<output>/mapping.txt` |
@@ -135,6 +275,7 @@ HapFold run -h -- dummy
 HapFold mapping -h
 HapFold scaffolding -h
 HapFold hifiasm -h
+HapFold --lc --help
 ```
 
 ### Hybrid Hifiasm mapping options
@@ -238,7 +379,7 @@ nextflow run epi2me-labs/wf-pore-c \
 
 samtools sort -n -@ THREADS \
   -o porec.monomers.name_sorted.bam \
-  wf_pore_c_out/<monomer_bam>
+  path/to/monomers.bam
 
 g++ -O3 scripts/porec2hic_bam_fast.cpp \
   -o porec2hic_bam_fast -lz
@@ -253,7 +394,9 @@ the R1 and R2 record counts are identical before assembly.
 
 ## Output files
 
-The principal final files are:
+The original HapFold workflow writes the following files to
+`PREFIX.hapfold/`. The standalone `scaffolding` command writes the same
+files to its specified output directory.
 
 | File | Description |
 |---|---|

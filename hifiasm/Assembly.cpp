@@ -72,6 +72,9 @@ void get_corrected_read_from_cigar(Cigar_record* cigar, char* pre_read, int pre_
     *new_length = new_i;
 }
 
+#ifdef HYBRID_NATIVE_STAGE1
+#include "native_stage1/HybridObservers.h"
+#endif
 void get_uncorrected_read_from_cigar(Cigar_record* cigar, char* new_read, int new_length, char* pre_read, int* pre_length)
 {
     int i, j;
@@ -1007,6 +1010,9 @@ void ha_ec(int64_t round, int num_pround, int des_idx, uint64_t *tot_b, uint64_t
         ha_idx = ha_pt_gen(&asm_opt, ha_flt_tab, round == 0? 0 : 1, 0, &R_INF, &hom_cov, &het_cov); // build the index
         asm_opt.hom_cov = hom_cov; asm_opt.het_cov = het_cov;
     }
+#ifdef HYBRID_NATIVE_STAGE1
+    if(round == 0) hybrid::observe_loaded(&R_INF);
+#endif
 	///debug_adapter(&asm_opt, &R_INF);
     if (round == 0 && ha_flt_tab == 0) // then asm_opt.hom_cov hasn't been updated
 		ha_opt_update_cov(&asm_opt, hom_cov);
@@ -2117,6 +2123,9 @@ int ha_assemble(void)
     if(ovlp_loaded == 2) ovlp_loaded = 0;
     ha_opt_update_cov_min(&asm_opt, asm_opt.hom_cov, MIN_N_CHAIN);
 
+#ifdef HYBRID_NATIVE_STAGE1
+    hybrid::observe_overlaps(&R_INF);
+#endif
     build_string_graph_without_clean(asm_opt.min_overlap_coverage, R_INF.paf, R_INF.reverse_paf, 
         R_INF.total_reads, R_INF.read_length, asm_opt.min_overlap_Len, asm_opt.max_hang_Len, asm_opt.clean_round, 
         asm_opt.gap_fuzz, asm_opt.min_drop_rate, asm_opt.max_drop_rate, asm_opt.output_file_name, asm_opt.large_pop_bubble_size, 0, !ovlp_loaded);

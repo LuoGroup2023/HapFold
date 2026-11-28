@@ -7,6 +7,7 @@
 #include "Levenshtein_distance.h"
 #include "htab.h"
 #include "hifiasm_entry.h"
+#include "WorkerOutput.h"
 
 int hifiasm_main(int argc, char *argv[])
 {
@@ -30,6 +31,18 @@ int hifiasm_main(int argc, char *argv[])
          * so destory_opt() is only safe after an assembly run.
          */
         return parse_result < 0 ? 1 : 0;
+    }
+
+    if (leanasm::debug_primary_before_hic &&
+        (!asm_opt.hic_reads[0] || !asm_opt.hic_reads[1] || asm_opt.polyploidy != 2 ||
+         ha_opt_triobin(&asm_opt) || asm_opt.fn_bin_poy)) {
+        fprintf(stderr, "[HapFold-LC] Retaining the pre-Hi-C primary requires diploid Hi-C assembly\n");
+        return 2;
+    }
+    if (leanasm::worker_output != leanasm::WorkerOutput::Full) {
+        asm_opt.write_index_to_disk = 0;
+        asm_opt.load_index_from_disk = 0;
+        asm_opt.bed_inconsist_rate = 0;
     }
 
     if (asm_opt.sec_in)

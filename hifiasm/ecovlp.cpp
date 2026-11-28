@@ -3,9 +3,15 @@
 #include <assert.h>
 #include "Correct.h"
 #include "Process_Read.h"
+#include "HelperChimeraPolicy.h"
+#include "WorkerOutput.h"
 #include "ecovlp.h"
+#ifdef HYBRID_NATIVE_STAGE3
+#include "NativeTrace.h"
+#endif
 #include "kthread.h"
 #include "htab.h"
+#include "V04Policy.h"
 #define HA_KMER_GOOD_RATIO 0.333
 #define E_KHIT 31
 #define CNS_DEL_E (0x7fffffffu)
@@ -3900,6 +3906,9 @@ static void worker_hap_post_rev(void *data, long i, int tid)
     }
 
     ha_compress_base(Get_READ(R_INF, i), a, l, &R_INF.N_site[i], nn);
+#ifdef HYBRID_NATIVE_STAGE3
+    hybrid::native_reverse_trace(i,l);
+#endif
 
     if(asm_opt.is_sc) {
         retrive_bqual(&(b->v8q), NULL, i, -1, -1, 0, sc_bn);
@@ -3969,7 +3978,7 @@ static void worker_hap_dc_ec_gen_new_idx(void *data, long i, int tid)
 
     h_ec_lchain_fast_new(b->ab, i, &b->self_read, &b->ovlp_read, &R_INF, &b->olist, &b->clist, &b->exz, &b->v16, &b->v64, &(R_INF.paf[i]), &(R_INF.reverse_paf[i]), 0.866666);
 
-    if((asm_opt.is_ont) && (is_uncorrected_read(&b->olist, &b->v64, qlen, 1600))) {
+    if((asm_opt.is_ont) && (!leanasm::lc_worker || leanasm_v04::policy().clear_gap1600) && (is_uncorrected_read(&b->olist, &b->v64, qlen, 1600))) {
         b->olist.length = 0;
         // fprintf(stderr, "[M::%s] rid::%ld\t%.*s\n", __func__, i, (int)Get_NAME_LENGTH(R_INF, i), Get_NAME(R_INF, i));
     }
@@ -4302,6 +4311,13 @@ static void worker_hap_dc_ec_chemical_arc_mark(void *data, long i, int tid)
 
     if(b->cnt[1] == 0) {
         msk[i] = (uint8_t)-1;
+        // Synthetic helpers intentionally span an ONT support dropout. Opt-in
+        // exemption applies only to their own chemical score; a biological
+        // partner rejected below still invalidates the pair normally.
+        if(leanasm::skip_helper_chimera(i,leanasm::CHEMICAL)) {
+            refresh_ec_ovec_buf_t0(b, REFRESH_N);
+            return;
+        }
         cov = cal_chemical_r_adv(&(R_INF.paf[i]), &b->v64, Get_READ_LENGTH((R_INF), i), asm_opt.chemical_flank, 0.02, 1);
         if(cov <= msk_cut) msk[i] = cov;
         if(cov <= msk_cut/**FORCE_CUT**/) {
@@ -5979,6 +5995,9 @@ static void worker_sl_ec(void *data, long i, int tid)
         // fprintf(stderr, "|%u%c(%c)", len, cm[c], ((c==1)||(c==2))?(cc[b]):('*')); // s_H
     }
     if(tot_e == 0) return;///no change
+#ifdef HYBRID_NATIVE_STAGE3
+    hybrid::native_edit_trace(i,scc.a[i].a,scc.a[i].n,R_INF.read_length[i]);
+#endif
 
     yn = yk; yk++; kv_resize(char, (*p), yk); p->a[yn] = '\0';
     recover_UC_Read(&p->z, &R_INF, i); ///b->z.length
@@ -6468,6 +6487,7 @@ void handle_chemical_arc(uint64_t n_thre, uint64_t n_a)
 
 uint8_t* gen_chemical_arc_rf(uint64_t n_thre, uint64_t n_a)
 {
+    leanasm::initialize_helper_policy();
     ec_ovec_buf_t *b = NULL; uint64_t k, chem_n = 0; uint8_t *ra = NULL;
     b = gen_ec_ovec_buf_t(n_thre);
     for (k = 0; k < n_thre; ++k) {

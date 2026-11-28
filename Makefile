@@ -64,6 +64,7 @@ HF_OBJ_DIR    := $(BUILD_DIR)/hapfold
 HA_OBJ_DIR    := $(BUILD_DIR)/hifiasm
 
 PROG          := HapFold
+CLI           := hapfold
 
 
 # ============================================================
@@ -92,7 +93,15 @@ HA_CXXFLAGS   := -g -O3 -msse4.2 -mpopcnt \
 DEPFLAGS      := -MMD -MP
 
 HF_INCLUDES   := -I. -I$(SRC_DIR)
-HA_INCLUDES   := -I$(HIFIASM_DIR)
+LC_DIR        := lc
+LC_OBJ_DIR    := $(BUILD_DIR)/lc
+LC_NAMES      := Budget Controller Detector EditMap Extend Flow HelperChimeraPolicy IO \
+                 Main MappedStore Native QA ReadStore SR Scaffolding \
+                 native_stage1/Support native_stage1/HybridObservers
+LC_OBJS       := $(addprefix $(LC_OBJ_DIR)/,$(addsuffix .o,$(LC_NAMES)))
+HA_INCLUDES   := -I$(HIFIASM_DIR) -I$(LC_DIR)
+LC_FLAGS      := -DHYBRID_NATIVE_STAGE1 -DHYBRID_NATIVE_STAGE2 -DHYBRID_NATIVE_STAGE3 \
+                 -DLEANASM_V03 -DLEANASM_V031
 
 
 # ============================================================
@@ -149,7 +158,8 @@ HA_ALL_NAMES := \
 	inter.o \
 	kalloc.o \
 	gfa_ut.o \
-	gchain_map.o
+	gchain_map.o \
+	ksw2_extz2_sse.o
 
 #
 # hifiasm 必须使用它自己的完整实现。同名文件不代表 ABI 兼容；
@@ -198,7 +208,10 @@ endif
 
 .PHONY: all clean check-shared standalone-hifiasm
 
-all: $(PROG)
+all: $(PROG) $(CLI)
+
+$(CLI): $(PROG)
+	ln -sf $(PROG) $@
 
 
 # ============================================================
@@ -253,10 +266,16 @@ $(HF_MAIN_OBJ): main.cpp \
 $(HA_OBJ_DIR)/%.o: $(HIFIASM_DIR)/%.cpp | $(HA_OBJ_DIR)
 	$(CXX) \
 		$(HA_CXXFLAGS) \
+		-std=c++17 \
+		$(LC_FLAGS) \
 		$(DEPFLAGS) \
 		$(HA_INCLUDES) \
 		-c $< \
 		-o $@
+
+$(LC_OBJ_DIR)/%.o: $(LC_DIR)/%.cpp
+	mkdir -p $(dir $@)
+	$(CXX) $(HA_CXXFLAGS) -std=c++17 $(LC_FLAGS) $(DEPFLAGS) $(HA_INCLUDES) -c $< -o $@
 
 $(HA_OBJ_DIR)/%.o: $(HIFIASM_DIR)/%.c | $(HA_OBJ_DIR)
 	$(CC) \
@@ -281,10 +300,10 @@ $(HA_MAIN_OBJ): $(HIFIASM_DIR)/hifiasm_main.cpp \
 # Embedded hifiasm shared library
 # ============================================================
 
-$(HA_SHARED_LIB): $(HA_OBJS) $(HA_MAIN_OBJ) | $(BUILD_DIR)
+$(HA_SHARED_LIB): $(HA_OBJS) $(HA_MAIN_OBJ) $(LC_OBJS) | $(BUILD_DIR)
 	$(CXX) -shared -Wl,-Bsymbolic \
-		$(HA_OBJS) $(HA_MAIN_OBJ) \
-		-lz -lpthread -lm \
+		$^ \
+		-lz -lpthread -lm -lcrypto -lstdc++fs -ldl \
 		-o $@
 
 
@@ -342,10 +361,11 @@ check-shared:
 # Optional standalone hifiasm
 # ============================================================
 
-standalone-hifiasm:
-	$(MAKE) \
-		-C $(HIFIASM_DIR) \
-		CXXFLAGS="$(HA_CXXFLAGS) -DHIFIASM_STANDALONE"
+standalone-hifiasm: $(HIFIASM_DIR)/hifiasm
+
+$(HIFIASM_DIR)/hifiasm: $(HIFIASM_DIR)/standalone.cpp $(HIFIASM_DIR)/hifiasm_entry.h $(HA_SHARED_LIB)
+	$(CXX) $(HA_CXXFLAGS) $< -L$(BUILD_DIR) -lhifiasm_embedded \
+		-Wl,-rpath,'$$ORIGIN/../$(BUILD_DIR)' -o $@
 
 
 # ============================================================
@@ -356,6 +376,7 @@ DEPS := \
 	$(HF_OBJS:.o=.d) \
 	$(HF_MAIN_OBJ:.o=.d) \
 	$(HA_OBJS:.o=.d) \
+	$(LC_OBJS:.o=.d) \
 	$(HA_MAIN_OBJ:.o=.d)
 
 -include $(DEPS)
@@ -369,6 +390,8 @@ clean:
 	rm -rf \
 		$(BUILD_DIR) \
 		$(PROG) \
+		$(CLI) \
+		$(HIFIASM_DIR)/hifiasm \
 		gmon.out \
 		a.out \
 		*.dSYM \

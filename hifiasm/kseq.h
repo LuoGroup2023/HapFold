@@ -194,6 +194,7 @@ typedef struct __kstring_t {
 		} /* else: the first header char has been read in the previous call */ \
 		seq->comment.l = seq->seq.l = seq->qual.l = 0; /* reset all members */ \
 		if ((r=ks_getuntil(ks, 0, &seq->name, &c)) < 0) return r;  /* normal exit: EOF or error */ \
+		seq->header_separator = c; \
 		if (c != '\n') ks_getuntil(ks, KS_SEP_LINE, &seq->comment, 0); /* read FASTA/Q comment */ \
 		if (seq->seq.s == 0) { /* we can do this in the loop below, but that is slower */ \
 			seq->seq.m = 256; \
@@ -231,6 +232,7 @@ typedef struct __kstring_t {
 		int last_char;							\
 		kstream_t *f;							\
 		uint64_t ID;                            \
+		int header_separator;                   \
 	} kseq_t;
 
 #define KSEQ_INIT2(SCOPE, type_t, __read)		\

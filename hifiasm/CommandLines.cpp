@@ -4,8 +4,12 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <limits.h>
+#include <cerrno>
 #include <sys/time.h>
 #include "CommandLines.h"
+#include "WorkerOutput.h"
+#include "V04Policy.h"
+#include "NativeOptions.h"
 #include "ketopt.h"
 #include "kseq.h"
 
@@ -302,12 +306,12 @@ void init_opt(hifiasm_opt_t* asm_opt)
     asm_opt->large_pop_bubble_size = 10000000;
     asm_opt->min_drop_rate = 0.2;
     asm_opt->max_drop_rate = 0.8;
-    asm_opt->max_hang_Len = 1000;
+    asm_opt->max_hang_Len = leanasm::lc_worker ? leanasm_v04::policy().max_hang : 1000;
     asm_opt->max_hang_rate = 0.8;
     asm_opt->gap_fuzz = 1000;
     asm_opt->min_overlap_Len = 50;
     asm_opt->min_overlap_coverage = 0;
-    asm_opt->max_short_tip = 3;
+    asm_opt->max_short_tip = leanasm::lc_worker ? leanasm_v04::policy().max_short_tip : 3;
     asm_opt->max_short_ul_tip = 6;
     asm_opt->max_contig_tip = 3;
     asm_opt->min_cnt = 2;
@@ -387,7 +391,7 @@ void init_opt(hifiasm_opt_t* asm_opt)
     asm_opt->chemical_flank = 256;
     asm_opt->ul_mod = 0;
 
-    asm_opt->rl_cut = 1000;
+    asm_opt->rl_cut = leanasm::lc_worker ? leanasm_v04::policy().read_min : 1000;
     asm_opt->sc_cut = 10;
 }   
 
@@ -878,13 +882,41 @@ int64_t inter_gsize(char *argv)
     return s;
 }
 
+static const char native_short_options[] = "hvt:o:k:w:m:n:r:a:b:z:x:y:p:c:d:M:P:if:D:FN:1:2:3:4:5:l:s:O:eu:";
+
+int read_native_options(int argc, char** argv, int first, std::vector<NativeOption>& out)
+{
+    ketopt_t opt = KETOPT_INIT;
+    opt.i = first;
+    do {
+        const int code = ketopt(&opt, argc, argv, 0, native_short_options, long_options);
+        if (code < 0 || code == '?' || code == ':') return -1;
+        if (opt.longidx >= 0) {
+            const auto& spec = long_options[opt.longidx];
+            if (spec.has_arg == ko_no_argument && opt.arg) return -1;
+            out.push_back({"--" + std::string(spec.name), opt.arg ? opt.arg : "", bool(spec.has_arg)});
+        } else {
+            out.push_back({std::string("-") + char(code), opt.arg ? opt.arg : "", opt.arg != nullptr});
+        }
+    } while (opt.i == first);
+    return opt.i;
+}
+
+int parse_native_haplotypes(const char* value)
+{
+    char* end = nullptr;
+    errno = 0;
+    const long n = strtol(value, &end, 10);
+    return errno || end == value || *end || n <= 0 || n > INT_MAX ? 0 : int(n);
+}
+
 int CommandLine_process(int argc, char *argv[], hifiasm_opt_t* asm_opt)
 {
     ketopt_t opt = KETOPT_INIT;
 
     int c;
 
-    while ((c = ketopt(&opt, argc, argv, 1, "hvt:o:k:w:m:n:r:a:b:z:x:y:p:c:d:M:P:if:D:FN:1:2:3:4:5:l:s:O:eu:", long_options)) >= 0) {
+    while ((c = ketopt(&opt, argc, argv, 1, native_short_options, long_options)) >= 0) {
         if (c == 'h')
         {
             Print_H(asm_opt);
@@ -965,7 +997,13 @@ int CommandLine_process(int argc, char *argv[], hifiasm_opt_t* asm_opt)
         else if (c == 322) asm_opt->seed = atol(opt.arg);
         else if (c == 323) asm_opt->n_perturb = atoi(opt.arg);
         else if (c == 324) asm_opt->f_perturb = atof(opt.arg);
-        else if (c == 325) asm_opt->polyploidy = atoi(opt.arg);
+        else if (c == 325) {
+            asm_opt->polyploidy = parse_native_haplotypes(opt.arg);
+            if (!asm_opt->polyploidy) {
+                fprintf(stderr, "[ERROR] --n-hap requires a positive integer\n");
+                return -1;
+            }
+        }
         else if (c == 326) asm_opt->n_weight = atoi(opt.arg);
         else if (c == 327) asm_opt->misjoin_len = atol(opt.arg);
         else if (c == 328) asm_opt->pur_global_coverage = atoi(opt.arg);

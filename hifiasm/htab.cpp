@@ -6,6 +6,7 @@
 #include "kthread.h"
 #include "khashl.h"
 #include "kseq.h"
+#include "RawCapture.h"
 #include "ksort.h"
 #include "htab.h"
 #include "Process_Read.h"
@@ -134,6 +135,20 @@ typedef struct {
 	uint64_t bs;
 	ha_ct1_t *h;
 } ha_ct_t;
+
+#ifdef HYBRID_NATIVE_STAGE2
+namespace hybrid {
+int native_count_k(const void* table) { return static_cast<const ha_ct_t*>(table)->k; }
+int native_count_lookup(const void* table,const uint64_t* x) {
+    const auto* h=static_cast<const ha_ct_t*>(table);
+    uint64_t planes[4]={x[0],x[1],x[2],x[3]};
+    uint64_t y=yak_hash_long(planes);
+    auto* bucket=h->h[y&((1ULL<<h->pre)-1)].h;
+    auto k=yak_ct_get(bucket,y);
+    return k==kh_end(bucket)?0:kh_key(bucket,k)&YAK_MAX_COUNT;
+}
+}
+#endif
 
 ///for 0-th counting, k = 51, pre = 12, n_hash = 4, n_shift = 37
 ///for 1-th counting, opt.k = 51, opt->pre = 12, opt->bf_n_hash = 4, opt.bf_shift = 0
@@ -709,7 +724,7 @@ static void *sf##_worker_count(void *data, int step, void *in) /** callback for 
 	pl_data_t *p = (pl_data_t*)data;\
 	/**uint8_t src_a[1000000], des_a[1000000];**/\
 	if (step == 0) { /** step 1: read a block of sequences**/\
-		int ret;\
+		int ret = 0;\
 		sf##_st_data_t *s;\
 		CALLOC(s, 1);\
 		s->p = p;\
@@ -759,6 +774,7 @@ static void *sf##_worker_count(void *data, int step, void *in) /** callback for 
 			}\
 		} else {\
 			while ((ret = kseq_read(p->ks)) >= 0) {\
+				if(p->rs_out && (p->flag & HAF_RS_WRITE_LEN)) hybrid::capture_raw_record(p->ks->name.s,p->ks->name.l,p->ks->comment.s,p->ks->comment.l,p->ks->header_separator,p->ks->seq.s,p->ks->seq.l,p->ks->qual.s,p->ks->qual.l);\
 				int l = (int)(p->ks->seq.l) - (int)(p->opt->adaLen) - (int)(p->opt->adaLen);\
 				if((l <= 0) || (l < asm_opt.rl_cut)) continue;\
 				if((asm_opt.is_sc) && (asm_opt.sc_cut > 0) && (!flt_quals(p->ks->qual.s+p->opt->adaLen, l, 33, asm_opt.sc_cut))) continue;\
@@ -807,6 +823,7 @@ static void *sf##_worker_count(void *data, int step, void *in) /** callback for 
 					break;\
 			}\
 		}\
+		if(!p->rs_in && !p->us_in && ret < -1 && p->rs_out && (p->flag & HAF_RS_WRITE_LEN)) hybrid::capture_raw_error(ret);\
 		if (s->sum_len == 0) free(s);\
 		else return s;\
 	} else if (step == 1) { /** step 2: extract k-mers**/\
@@ -1023,6 +1040,7 @@ ha_ct_t *ha_count(const hifiasm_opt_t *asm_o, int flag, int HPC, int k, int w, h
 		if(h) n_bs += h->bs;
 	}
 	if(h) h->bs = n_bs;	
+	if(rs && (flag & HAF_RS_WRITE_LEN)) hybrid::capture_raw_finish();
 	if (h && opt.bf_shift > 0)
 		ha_ct_destroy_bf(h);
 	return h;
@@ -1133,6 +1151,9 @@ void *ha_ft_ug_gen(const hifiasm_opt_t *asm_opt, ma_utg_v *us, int is_HPC, int k
 	return (void*)flt_tab;
 }
 
+#ifdef HYBRID_NATIVE_STAGE1
+#include "native_stage1/HybridObservers.h"
+#endif
 void *ha_ft_gen(const hifiasm_opt_t *asm_opt, All_reads *rs, int *hom_cov, int is_hp_mode, int read_from_store)
 {
 	yak_ft_t *flt_tab;
@@ -1160,6 +1181,9 @@ void *ha_ft_gen(const hifiasm_opt_t *asm_opt, All_reads *rs, int *hom_cov, int i
 		cutoff = (int)(peak_hom * asm_opt->high_factor);
 		if (cutoff > YAK_MAX_COUNT - 1) cutoff = YAK_MAX_COUNT - 1;
 	}
+#ifdef HYBRID_NATIVE_STAGE1
+    if(!(ex_flag & HAF_SKIP_READ)) hybrid::observe_count(h, cnt, YAK_N_COUNTS, rs);
+#endif
 	ha_ct_shrink(h, cutoff, YAK_MAX_COUNT, asm_opt->thread_num);
 	flt_tab = gen_hh(h, asm_opt->max_kmer_cnt);
 	ha_ct_destroy(h);

@@ -2,6 +2,7 @@
 #include "float.h"
 #include <math.h>
 #include "hic.h"
+#include "WorkerOutput.h"
 #include "htab.h"
 #include "assert.h"
 #include "Overlaps.h"
@@ -502,6 +503,7 @@ void hc_pt_t_gen_single(hc_pt1_t* pt, uint64_t* up_bound, uint64_t* low_bound)
 
 int write_hc_pt_index(ha_ug_index* idx, char* file_name)
 {
+    if (leanasm::lc_worker) return 0;
     char* gfa_name = (char*)malloc(strlen(file_name)+25);
     sprintf(gfa_name, "%s.hic.tlb.bin", file_name);
     FILE* fp = fopen(gfa_name, "w");
@@ -1138,8 +1140,134 @@ uint64_t *pos_list, uint64_t cnt, uint64_t* c_sfx)
 }
 
 #define is_update_hit(mL, mR, cL, cR) (((mL)<(cL))||((mL)==(cL)&&(mR)<(cR))) 
+inline void compress_mapped_pos_lc(const ha_ug_index* idx, kvec_vote* buf, uint64_t buf_iter, uint64_t ovlp_thre)
+{
+    if(buf_iter >= buf->a.n)
+    {
+        buf->a.n = buf_iter;
+        return;
+    }
+    s_hit *p = NULL;
+    uint64_t rev, uID, ref_p, self_p, eLen, tLen, i, j, cnt;
+    uint64_t max_beg = 0, max_end = 0, max_i, max_occ, cur_beg, cur_end, ovlp;
+    uint64_t second_i = (uint64_t)-1, second_occ;
+    uint64_t max_eLen, sec_eLen;
+    double max_eRate, sec_eRate, eRate;
+    p = buf->a.a + buf_iter;
+    cnt = buf->a.n - buf_iter;
+    if(cnt > 1) radix_sort_hc_s_hit_off_cnt(p, p + cnt); ///buf save all hits, here sort by offset in reads
+    max_eLen = 0; max_i = (uint64_t)-1; max_occ = 0; max_eRate = -1;
+    for (j = 1, i = 0; j <= cnt; ++j)
+    {
+        if(j == cnt || p[j].off_cnt != p[i].off_cnt)
+        {
+            ///occ = j - i;
+            interpret_pos((ha_ug_index*)idx, &p[i], &rev, &uID, &ref_p, &self_p, &eLen, &tLen);
+            eRate = (double)(eLen)/(double)(tLen);
+            if(is_update_hit(max_eLen, max_eRate, eLen, eRate))
+            {
+                max_eLen = eLen; max_eRate = eRate;
+                max_end = self_p; max_beg = self_p + 1 - tLen;
+                max_i = i; max_occ = j - i;
+            }
+            // fprintf(stderr, "\n++++++[%lu, %lu] uID: %lu, ref_p: %lu, self_p: %lu, eLen: %lu, tLen: %lu, max_i: %lu\n",
+            // i, j, uID, ref_p, self_p, eLen, tLen, max_i);
+            i = j;///must
+        }
+    }
+
+
+    sec_eLen = 0; second_i = (uint64_t)-1; second_occ = 0; sec_eRate = -1;
+    for (j = 1, i = 0; j <= cnt; ++j)
+    {
+        if(j == cnt || p[j].off_cnt != p[i].off_cnt)
+        {
+            if(i != max_i)
+            {
+                interpret_pos((ha_ug_index*)idx, &p[i], &rev, &uID, &ref_p, &self_p, &eLen, &tLen);
+                eRate = (double)(eLen)/(double)(tLen);
+                cur_end = self_p;
+                cur_beg = self_p + 1 - tLen;
+                // fprintf(stderr, "\n----[%lu, %lu] uID: %lu, ref_p: %lu, self_p: %lu, eLen: %lu, tLen: %lu, max_i: %lu\n",
+                // i, j, uID, ref_p, self_p, eLen, tLen, max_i);
+                // fprintf(stderr, "max_beg: %lu, max_end: %lu, cur_beg: %lu, cur_end: %lu\n",
+                // max_beg, max_end, cur_beg, cur_end);
+                ///overlap with max interval
+                if(MAX(cur_beg, max_beg) <= MIN(cur_end, max_end))
+                {
+                    ovlp = MIN(cur_end, max_end) - MAX(cur_beg, max_beg) + 1;
+                    /*******************************for debug************************************/
+                    if(ovlp == MIN(max_end+1-max_end, tLen))///for non-unique k-mer
+                    {
+                        i = j;///must
+                        continue;///fully contain
+                    }
+                    if(ovlp > ((max_end+1-max_end)*0.8) && eLen > (max_eLen*0.8))///best is not unique
+                    {
+                        buf->a.n = buf_iter;
+                        return;
+                    }
+                    if(ovlp > ((max_end+1-max_end)*0.15) + 1)
+                    {
+                        i = j;///must
+                        continue;///fully contain
+                    }
+
+                    // if(ovlp > (MIN((max_end+1-max_end), (cur_end+1-cur_end))*0.15) + 1)
+                    // {
+                    //     if(eLen > (max_eLen*0.8))///best is not unique
+                    //     {
+                    //         buf->a.n = buf_iter;
+                    //         return;
+                    //     }
+                    //     i = j;///must
+                    //     continue;
+                    // }
+                    /*******************************for debug************************************/
+                }
+
+                if(is_update_hit(sec_eLen, sec_eRate, eLen, eRate))
+                {
+                    sec_eLen = eLen; sec_eRate = eRate;
+                    second_i = i; second_occ = j - i;
+                }
+            }
+            i = j;///must
+        }
+    }
+
+    // fprintf(stderr, "max_i: %lu, max_occ: %lu, second_i: %lu, second_occ: %lu\n",
+    //             max_i, max_occ, second_i, second_occ);
+
+    if(second_i == (uint64_t)-1)
+    {
+        i = 0;
+        for (j = max_i; j < max_i + max_occ; j++, i++) p[i] = p[j];
+    }
+    else ///be carful about overwritten
+    {
+        i = 0;
+        if(max_i <= second_i)
+        {
+            for (j = max_i; j < max_i + max_occ; j++, i++) p[i] = p[j];
+            for (j = second_i; j < second_i + second_occ; j++, i++) p[i] = p[j];
+        }
+        else
+        {
+            for (j = second_i; j < second_i + second_occ; j++, i++) p[i] = p[j];
+            for (j = max_i; j < max_i + max_occ; j++, i++) p[i] = p[j];
+        }
+    }
+
+    buf->a.n = buf_iter + max_occ + second_occ;
+}
+
 inline void compress_mapped_pos_advance(const ha_ug_index* idx, kvec_vote* buf, uint64_t buf_iter, uint64_t ovlp_thre)
 {
+    if (leanasm::lc_worker) {
+        compress_mapped_pos_lc(idx, buf, buf_iter, ovlp_thre);
+        return;
+    }
     if(buf_iter >= buf->a.n)
     {
         buf->a.n = buf_iter;
@@ -5279,7 +5407,31 @@ int load_hc_links(hc_links* link, const char *fn)
     return 1;
 }
 
-void write_hc_hits(kvec_pe_hit* hits, ma_ug_t* ug, const char *fn)
+static void write_lc_mapping_gfa(ma_ug_t* ug, const ma_sub_t* cut, const char* fn)
+{
+    if(!leanasm::lc_worker || !cut) return;
+    char* name=(char*)calloc(strlen(fn)+64,1);
+    sprintf(name,"%s.hic.mapping.p_utg.noseq.gfa",fn);
+    FILE* fp=fopen(name,"w");
+    if(!fp) { fprintf(stderr,"[E::%s] Cannot retain native Hi-C mapping graph\n",__func__); free(name); return; }
+    fprintf(fp,"#hapfold_lc_native_hic_mapping_v1\n");
+    for(uint64_t i=0;i<ug->u.n;++i) {
+        ma_utg_t* p=&ug->u.a[i];
+        fprintf(fp,"S\tutg%06lu%c\t*\tLN:i:%u\n",i+1,"lc"[p->circ],p->len);
+        uint64_t offset=0;
+        for(uint64_t j=0;j<p->n;++j) {
+            uint64_t packed=p->a[j],rid=packed>>33;
+            if(packed!=(uint64_t)-1 && rid<R_INF.total_reads)
+                fprintf(fp,"A\tutg%06lu%c\t%lu\t%c\t%.*s\t%u\t%u\tid:i:%lu\n",
+                    i+1,"lc"[p->circ],offset,"+-"[(packed>>32)&1],
+                    (int)Get_NAME_LENGTH(R_INF,rid),Get_NAME(R_INF,rid),cut[rid].s,cut[rid].e,rid);
+            offset+=(uint32_t)packed;
+        }
+    }
+    fclose(fp);free(name);
+}
+
+void write_hc_hits(kvec_pe_hit* hits, ma_ug_t* ug, const char *fn, const ma_sub_t* cut = nullptr)
 {
     char *buf = (char*)calloc(strlen(fn) + 25, 1);
     sprintf(buf, "%s.hic.lk.bin", fn);
@@ -5291,6 +5443,7 @@ void write_hc_hits(kvec_pe_hit* hits, ma_ug_t* ug, const char *fn)
 
     fclose(fp);
     free(buf);
+    write_lc_mapping_gfa(ug, cut, fn);
 }
 
 /* Export the already-computed hifiasm Hi-C/Pore-C mappings in HapFold's
@@ -5502,6 +5655,7 @@ void debug_hc_hits_v14(kvec_pe_hit_hap* i_hits, const char *fn, const ha_ug_inde
 
 int load_hc_hits(kvec_pe_hit* hits, ma_ug_t* ug, const char *fn)
 {
+    if (leanasm::lc_worker) return 0;
     uint64_t flag = 0;
     char *buf = (char*)calloc(strlen(fn) + 25, 1);
     sprintf(buf, "%s.hic.lk.bin", fn);
@@ -10134,6 +10288,12 @@ H_partition* hap, int8_t *s, mc_gg_status *sa, trans_idx* dis)
         t_d = (t_d << 1) + 1 - is_s;
 
         kv_push(uint64_t, buf, t_d); 
+    }
+
+    if (buf.n == 0) {
+        dis->n = 0;
+        kv_destroy(buf);
+        return 0;
     }
 
     ///might have bias, we may not use right linkage larger than trans rc linkage
@@ -17133,7 +17293,7 @@ int hic_short_align(const enzyme *fn1, const enzyme *fn2, ha_ug_index* idx, ug_o
     if(!load_hc_hits(&sl.hits, idx->ug, asm_opt.output_file_name))
     {
         alignment_worker_pipeline(&sl, fn1, fn2);
-        write_hc_hits(&sl.hits, idx->ug, asm_opt.output_file_name);
+        write_hc_hits(&sl.hits, idx->ug, asm_opt.output_file_name, opt->coverage_cut);
     }
     sl.hits.uID_bits = idx->uID_bits; sl.hits.pos_mode = idx->pos_mode;
     write_hapfold_hybrid_mapping(&sl.hits, idx, asm_opt.output_file_name);
@@ -17360,7 +17520,7 @@ spg_t *hic_short_pre_align(const enzyme *fn1, const enzyme *fn2, ha_ug_index* id
     {
         alignment_worker_pipeline(&sl, fn1, fn2);
         fprintf(stderr, "sb0sb\n");
-        write_hc_hits(&sl.hits, idx->ug, asm_opt.output_file_name);
+        write_hc_hits(&sl.hits, idx->ug, asm_opt.output_file_name, opt->coverage_cut);
         fprintf(stderr, "sb1sb\n");
     }
     sl.hits.uID_bits = idx->uID_bits; sl.hits.pos_mode = idx->pos_mode;
@@ -17460,7 +17620,7 @@ int hic_short_align_poy(const enzyme *fn1, const enzyme *fn2, ha_ug_index* idx, 
     if(!load_hc_hits(&sl.hits, idx->ug, asm_opt.output_file_name))
     {
         alignment_worker_pipeline(&sl, fn1, fn2);
-        write_hc_hits(&sl.hits, idx->ug, asm_opt.output_file_name);
+        write_hc_hits(&sl.hits, idx->ug, asm_opt.output_file_name, opt->coverage_cut);
     }
 
     hc_links link;
@@ -17775,7 +17935,7 @@ int hic_short_align_mmhap(const enzyme *fn1, const enzyme *fn2, ha_ug_index* idx
 
     if(!load_hc_hits(&sl.hits, idx->ug, asm_opt.output_file_name)) {
         alignment_worker_pipeline(&sl, fn1, fn2);
-        write_hc_hits(&sl.hits, idx->ug, asm_opt.output_file_name);
+        write_hc_hits(&sl.hits, idx->ug, asm_opt.output_file_name, opt->coverage_cut);
     }
     sl.hits.uID_bits = idx->uID_bits; sl.hits.pos_mode = idx->pos_mode;
     write_hapfold_hybrid_mapping(&sl.hits, idx, asm_opt.output_file_name);

@@ -1,5 +1,7 @@
 # Build products
 /HapFold
+/hapfold
+/hifiasm/hifiasm
 /build/
 *.o
 *.a.d
@@ -30,8 +32,6 @@
 /final_benchmark_figures_*/
 /versions/
 /docs/
-/.agents/
-/.codex/
 /__pycache__/
 *.pyc
 /run_hg002_qv_remote.sh

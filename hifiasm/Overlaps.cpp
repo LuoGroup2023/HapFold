@@ -1,10 +1,18 @@
 #include <stdio.h>
+#ifdef HYBRID_NATIVE_STAGE1
+#include "native_stage1/HybridObservers.h"
+#endif
 #include <stdlib.h>
+#include <string>
+#include <vector>
+#include <utility>
 #define __STDC_LIMIT_MACROS
 #include <stdint.h>
 #include "Overlaps.h"
 #include "ksort.h"
 #include "Process_Read.h"
+#include "HelperChimeraPolicy.h"
+#include "WorkerOutput.h"
 #include "CommandLines.h"
 #include "Hash_Table.h"
 #include "Correct.h"
@@ -2459,6 +2467,7 @@ ma_sub_t* coverage_cut, float shift_rate, all_ul_t *x, uint64_t ul_thres)
     for (i = 0; i < n_read; ++i) 
     {
         coverage_cut[i].c = PRIMARY_LABLE;
+        if(leanasm::skip_helper_chimera(i,leanasm::READ_CHIMERA)) continue;
         rLen = readLen[i];
 
 
@@ -13853,6 +13862,7 @@ long long miniedgeLen, uint32_t stops_threshold, R_to_U* ruIndex)
 void output_unitig_graph(asg_t *sg, ma_sub_t* coverage_cut, char* output_file_name, 
 ma_hit_t_alloc* sources, R_to_U* ruIndex, int max_hang, int min_ovlp)
 {
+    if(leanasm::worker_output != leanasm::WorkerOutput::Full) return;
     kvec_asg_arc_t_warp new_rtg_edges;
     kv_init(new_rtg_edges.a);
 
@@ -14207,6 +14217,10 @@ ma_hit_t_alloc* sources, R_to_U* ruIndex, int max_hang, int min_ovlp, kvec_asg_a
     ma_ug_print(*ug, sg, coverage_cut, sources, ruIndex, "ptg", output_file);
     fclose(output_file);
 
+    if(leanasm::worker_output == leanasm::WorkerOutput::Contigs) {
+        free(gfa_name);
+        return;
+    }
     sprintf(gfa_name, "%s.p_ctg.noseq.gfa", output_file_name);
     output_file = fopen(gfa_name, "w");
     ma_ug_print_simple(*ug, sg, coverage_cut, sources, ruIndex, "ptg", output_file);
@@ -16241,6 +16255,26 @@ void refine_hic_trans_mmhap(ug_opt_t *opt, kv_u_trans_t *ta, asg_t *sg, ma_ug_t 
 
 void output_contig_graph_alternative(asg_t *sg, ma_sub_t* coverage_cut, char* output_file_name,
 ma_hit_t_alloc* sources, R_to_U* ruIndex, int max_hang, int min_ovlp);
+// print_utg already builds the primary on graph copies before hic_analysis.
+// This diagnostic only retains its closed output; it performs no graph operation.
+static void retain_pre_hic_primary(const char* prefix)
+{
+    if(!leanasm::debug_primary_before_hic)return;
+    std::string source=std::string(prefix)+".p_ctg.gfa";
+    std::string target=std::string(prefix)+".pre_hic.p_ctg.gfa";
+    FILE* in=fopen(source.c_str(),"rb");FILE* out=fopen(target.c_str(),"wb");
+    if(!in||!out){fprintf(stderr,"[LeanAsm] Cannot retain pre-Hi-C primary\n");exit(EXIT_FAILURE);}
+    char buffer[65536];size_t n;bool ok=true;
+    while((n=fread(buffer,1,sizeof buffer,in)))if(fwrite(buffer,1,n,out)!=n){ok=false;break;}
+    if(ferror(in))ok=false;
+    if(fclose(in))ok=false;if(fclose(out))ok=false;
+    if(!ok){fprintf(stderr,"[LeanAsm] Incomplete pre-Hi-C primary\n");exit(EXIT_FAILURE);}
+    out=fopen((target+".provenance.json").c_str(),"w");
+    if(!out){fprintf(stderr,"[LeanAsm] Cannot write pre-Hi-C provenance\n");exit(EXIT_FAILURE);}
+    fputs("{\"stage\":\"before_hic_analysis\",\"hic_contacts_used\":false,\"object\":\"p_ctg\",\"graph_source\":\"same_run_graph_copies\",\"standalone_no_hic_equivalence_verified\":false}\n",out);
+    if(fclose(out)){fprintf(stderr,"[LeanAsm] Cannot close pre-Hi-C provenance\n");exit(EXIT_FAILURE);}
+    fprintf(stderr,"[LeanAsm] Retained %s before Hi-C contact analysis\n",target.c_str());
+}
 void output_hic_graph(asg_t *sg, ma_sub_t* coverage_cut, char* output_file_name, 
 ma_hit_t_alloc* sources, ma_hit_t_alloc* reverse_sources, 
 long long tipsLen, float tip_drop_ratio, long long stops_threshold, 
@@ -16262,6 +16296,10 @@ long long gap_fuzz, bub_label_t* b_mask_t, ug_opt_t *opt)
     hap_cov_t *cov = NULL;
     trans_chain* t_ch = NULL;
     if((asm_opt.flag & HA_F_VERBOSE_GFA)) t_ch = load_hc_trans(output_file_name);
+    if(leanasm::debug_primary_before_hic && t_ch) {
+        fprintf(stderr,"[LeanAsm] Debug primary requires a fresh pre-Hi-C graph, not a cached trans-chain\n");
+        exit(EXIT_FAILURE);
+    }
     
     if(!t_ch)
     {
@@ -16275,6 +16313,8 @@ long long gap_fuzz, bub_label_t* b_mask_t, ug_opt_t *opt)
         max_hang, min_ovlp, &new_rtg_edges, &cov, b_mask_t, 1, 0);
         print_utg(&copy_ug, copy_sg, coverage_cut, output_file_name, sources, ruIndex, max_hang, 
         min_ovlp, &new_rtg_edges);
+
+        retain_pre_hic_primary(output_file_name);
 
         if(asm_opt.is_alt)
         {
@@ -19343,10 +19383,16 @@ R_to_U* ruIndex, utg_trans_t *o, uint8_t* is_r_het)
         }
         if(i!=nw) continue;
 
-        n_reduced++;
         b_0.b.n = 0;
         read_num = 0;
         get_unitig(g, ug, v_beg^1, &v_end, &ll, &tmp, &max_stop_nodeLen, &max_stop_baseLen, 1, &b_0);
+        bool protected_chain=false;
+        if(leanasm::helper_policy_enabled())for(uint64_t ci=0;ci<b_0.b.n&&!protected_chain;++ci) {
+            ma_utg_t *cu=&ug->u.a[b_0.b.a[ci]>>1];
+            for(uint64_t cr=0;cr<cu->n;++cr)if(leanasm::skip_helper_chimera(cu->a[cr]>>33,leanasm::UNITIG_TOPOLOGY)){protected_chain=true;break;}
+        }
+        if(protected_chain)continue;
+        n_reduced++;
         for (k = 0; k < b_0.b.n; k++)
         {
             g->seq[b_0.b.a[k]>>1].c = ALTER_LABLE;
@@ -21214,6 +21260,12 @@ int is_bench, bub_label_t* b_mask_t, char *f_prefix, uint8_t *kpt_buf, kvec_asg_
     ma_ug_print(ug, sg, coverage_cut, sources, ruIndex, (flag==FATHER?"h1tg":"h2tg"), output_file);
     fclose(output_file);
 
+    if(leanasm::worker_output == leanasm::WorkerOutput::Contigs) {
+        free(gfa_name);
+        ma_ug_destroy(ug);
+        kv_destroy(new_rtg_edges.a);
+        return NULL;
+    }
     sprintf(gfa_name, "%s.%s.p_ctg.noseq.gfa", output_file_name, f_prefix?f_prefix:(flag==FATHER?"hap1":"hap2"));
     output_file = fopen(gfa_name, "w");
     ma_ug_print_simple(ug, sg, coverage_cut, sources, ruIndex, (flag==FATHER?"h1tg":"h2tg"), output_file);
@@ -21250,6 +21302,10 @@ R_to_U* ruIndex, int max_hang, int min_ovlp, char *f_prefix)
     ma_ug_print(ug, sg, coverage_cut, sources, ruIndex, (flag==FATHER?"h1tg":"h2tg"), output_file);
     fclose(output_file);
 
+    if(leanasm::worker_output == leanasm::WorkerOutput::Contigs) {
+        free(gfa_name);
+        return;
+    }
     sprintf(gfa_name, "%s.%s.p_ctg.noseq.gfa", output_file_name, f_prefix?f_prefix:(flag==FATHER?"hap1":"hap2"));
     output_file = fopen(gfa_name, "w");
     ma_ug_print_simple(ug, sg, coverage_cut, sources, ruIndex, (flag==FATHER?"h1tg":"h2tg"), output_file);
@@ -32613,12 +32669,21 @@ R_to_U* ruIndex, int max_hang, int min_ovlp, const ug_opt_t *uopt)
     ma_ug_seq(ug, sg, coverage_cut, sources, &new_rtg_edges, max_hang, min_ovlp, 0, 1);
 
     fprintf(stderr, "Writing processed unitig GFA to disk... \n");
+#ifdef HYBRID_NATIVE_STAGE1
+    hybrid::observe_putg(ug, coverage_cut, &R_INF);
+#endif
     char* gfa_name = (char*)malloc(strlen(output_file_name)+35);
     sprintf(gfa_name, "%s.p_utg.gfa", output_file_name);
     FILE* output_file = fopen(gfa_name, "w");
     ma_ug_print(ug, sg, coverage_cut, sources, ruIndex, "utg", output_file);
     fclose(output_file);
     
+    if(leanasm::worker_output == leanasm::WorkerOutput::Unitigs) {
+        free(gfa_name);
+        ma_ug_destroy(ug);
+        kv_destroy(new_rtg_edges.a);
+        return;
+    }
     sprintf(gfa_name, "%s.p_utg.noseq.gfa", output_file_name);
     output_file = fopen(gfa_name, "w");
     ma_ug_print_simple(ug, sg, coverage_cut, sources, ruIndex, "utg", output_file);
@@ -39228,6 +39293,7 @@ void prt_dbg_rid_ovlp(ma_hit_t_alloc *ov, int64_t rid, char *rn, const char *cmd
 asg_t *gen_init_sg(int32_t min_dp, uint64_t n_read, int64_t mini_overlap_length, int64_t max_hang_length, int64_t gap_fuzz,
 ma_hit_t_alloc* src, uint64_t* readLen, R_to_U* ruIndex, bub_label_t *b_mask_t, ma_sub_t** cov, all_ul_t *ul, telo_end_t *te)
 {
+    leanasm::initialize_helper_policy();
     asg_t *sg = NULL; 
     // prt_dbg_rid_ovlp(src, -1, (char*)"c85c2e91-0490-438b-977b-b7d056973996", "1");
     if(ul) rescue_src_ul(src, n_read, UL_COV_THRES);
@@ -39594,8 +39660,11 @@ ma_sub_t **coverage_cut_ptr, uint8_t *cmk, int debug_g)
     flat_soma_v(sg, sources, ruIndex);
     **/
 
-    output_contig_graph_primary_pre(sg, coverage_cut, o_file, sources, reverse_sources, 
-        asm_opt.small_pop_bubble_size, asm_opt.max_short_tip, ruIndex, max_hang_length, mini_overlap_length, &uopt);
+    if(leanasm::worker_output != leanasm::WorkerOutput::Contigs) {
+        output_contig_graph_primary_pre(sg, coverage_cut, o_file, sources, reverse_sources,
+            asm_opt.small_pop_bubble_size, asm_opt.max_short_tip, ruIndex, max_hang_length, mini_overlap_length, &uopt);
+    }
+    if(leanasm::worker_output != leanasm::WorkerOutput::Unitigs) {
     
     // if(asm_opt.ar) {
     //     char *op_file = get_outfile_name(o_file);
@@ -39665,6 +39734,7 @@ ma_sub_t **coverage_cut_ptr, uint8_t *cmk, int debug_g)
         output_contig_graph_alternative(sg, coverage_cut, o_file, sources, ruIndex, max_hang_length, mini_overlap_length);
     }
 
+    }
 	*coverage_cut_ptr = coverage_cut;
 	*sg_ptr = sg;
     destory_bub_label_t(&b_mask_t); 

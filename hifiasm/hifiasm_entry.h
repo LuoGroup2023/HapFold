@@ -8,5 +8,7 @@
 #endif
 
 HIFIASM_API int hifiasm_main(int argc, char *argv[]);
+HIFIASM_API int hapfold_lc_main(int argc, char *argv[]);
+HIFIASM_API int hapfold_lc_worker(int argc, char *argv[]);
 
 #endif
